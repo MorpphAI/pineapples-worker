@@ -83,6 +83,30 @@ export class AccommodationRepository {
 
         return result || null;
     }
+
+    /** Nome e zone_override ativo de cada apartamento, para calcular a zona efetiva. */
+    async findZoneSourcesByIds(ids: string[]): Promise<Map<string, { name: string; zoneOverride: string | null }>> {
+        const out = new Map<string, { name: string; zoneOverride: string | null }>();
+        const unique = Array.from(new Set(ids.filter(Boolean)));
+        for (let i = 0; i < unique.length; i += 90) {
+            const chunk = unique.slice(i, i + 90);
+            const placeholders = chunk.map(() => "?").join(", ");
+            const { results } = await this.db
+                .prepare(`
+                    SELECT a.accommodation_id, a.name,
+                           CASE WHEN o.is_active = 1 THEN o.zone_override ELSE NULL END AS zone_override
+                    FROM accommodations a
+                    LEFT JOIN accommodation_cleaning_overrides o ON o.accommodation_id = a.accommodation_id
+                    WHERE a.accommodation_id IN (${placeholders})
+                `)
+                .bind(...chunk)
+                .all<{ accommodation_id: string; name: string; zone_override: string | null }>();
+            for (const row of results || []) {
+                out.set(String(row.accommodation_id), { name: row.name, zoneOverride: row.zone_override || null });
+            }
+        }
+        return out;
+    }
 }
 
 type AccommodationUpsertRow = Pick<
