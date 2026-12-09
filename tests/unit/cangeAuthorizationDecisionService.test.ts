@@ -77,6 +77,39 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("CangeAuthorizationDecisionService — zona terceirizada", () => {
+  function serviceWithZones(checkouts: AvantioBooking[], zones: Record<string, string | null>, failLookup = false) {
+    return new CangeAuthorizationDecisionService(
+      { AVANTIO_API_KEY: "", AVANTIO_BASE_URL: "", API_KEY: "", DB: {} as D1Database } satisfies Env,
+      { getCheckins: async () => [], getCheckouts: async () => checkouts },
+      buildCangeAuthorizationKey,
+      async () => {
+        if (failLookup) throw new Error("D1 fora");
+        return new Map(Object.entries(zones));
+      },
+    );
+  }
+
+  it("tira do planejamento os apartamentos da ZonaY e mantém os demais", async () => {
+    const result = await serviceWithZones([
+      booking("apt-y", BookingStatus.CONFIRMED, { guest: { id: "g1" } }),
+      booking("apt-1", BookingStatus.CONFIRMED, { guest: { id: "g2" } }),
+    ], { "apt-y": "ZONAY", "apt-1": "ZONA1" }).getDecisions(DATE);
+
+    expect(result.decisions.map(d => d.accommodationId)).toEqual(["apt-1"]);
+    expect(result.skipped).toEqual([expect.objectContaining({ accommodationId: "apt-y", reason: "outsourced_zone" })]);
+    expect(result.summary.outsourcedZoneSkipped).toBe(1);
+  });
+
+  it("se a leitura de zonas falhar, segue sem filtrar", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await serviceWithZones([
+      booking("apt-y", BookingStatus.CONFIRMED, { guest: { id: "g1" } }),
+    ], {}, true).getDecisions(DATE);
+    expect(result.decisions.map(d => d.accommodationId)).toEqual(["apt-y"]);
+  });
+});
+
 describe("CangeAuthorizationDecisionService", () => {
   it("returns OUT for a real checkout without a real checkin", async () => {
     const result = await buildService([

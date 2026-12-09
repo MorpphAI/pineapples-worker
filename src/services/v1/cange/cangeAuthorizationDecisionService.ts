@@ -7,6 +7,8 @@ import {
 import { AvantioBooking } from "../../../types/avantioTypes";
 import { Env } from "../../../types/configTypes";
 import { isValidBookingStatus } from "../../../utils/scaleUtils";
+import { extractZoneFromAccommodationName, isOutsourcedCleaningZone } from "../../../domain/scale/zoneMatching";
+import { AccommodationRepository } from "../../../repositories/accommodation/accommodationRepository";
 
 const CANGE_AUTHORIZATION_SOURCE = "avantio-cange-status";
 const SENSITIVE_DIAGNOSTIC_FIELDS = new Set([
@@ -27,7 +29,22 @@ export type CangeSkippedReason =
   | "operational_block"
   | "unknown_calendar_record"
   | "ambiguous_multiple_checkouts"
-  | "ambiguous_multiple_checkins";
+  | "ambiguous_multiple_checkins"
+  | "outsourced_zone";
+
+/** Devolve a zona efetiva (override do PineOS ou nome na Avantio) de cada apartamento. */
+export type AccommodationZoneLookup = (accommodationIds: string[]) => Promise<Map<string, string | null>>;
+
+export function buildD1AccommodationZoneLookup(env: Env): AccommodationZoneLookup {
+  return async (accommodationIds) => {
+    const sources = await new AccommodationRepository(env.DB).findZoneSourcesByIds(accommodationIds);
+    const zones = new Map<string, string | null>();
+    for (const [id, source] of sources) {
+      zones.set(id, source.zoneOverride || extractZoneFromAccommodationName(source.name));
+    }
+    return zones;
+  };
+}
 
 export type CangeAuthorizationDecisionResult = {
   success: boolean;
@@ -41,6 +58,7 @@ export type CangeAuthorizationDecisionResult = {
     dateMismatchCheckinsSkipped: number;
     dateMismatchCheckoutsSkipped: number;
     operationalBlocksSkipped: number;
+    outsourcedZoneSkipped: number;
     unknownRecordsSkipped: number;
     duplicateCheckinsSuppressed: number;
     duplicateCheckoutsSuppressed: number;
@@ -294,14 +312,28 @@ export function buildSafeBookingDiagnostic(
 export class CangeAuthorizationDecisionService {
   private readonly avantioApiGateway: AvantioAuthorizationGateway;
   private readonly idempotencyKeyBuilder: IdempotencyKeyBuilder;
+  private readonly zoneLookup: AccommodationZoneLookup;
 
   constructor(
     env: Env,
     avantioApiGateway: AvantioAuthorizationGateway = new AvantioApiGateway(env),
     idempotencyKeyBuilder: IdempotencyKeyBuilder = buildCangeAuthorizationKey,
+    zoneLookup: AccommodationZoneLookup = buildD1AccommodationZoneLookup(env),
   ) {
     this.avantioApiGateway = avantioApiGateway;
     this.idempotencyKeyBuilder = idempotencyKeyBuilder;
+    this.zoneLookup = zoneLookup;
+  }
+
+  private async loadZones(accommodationIds: string[]): Promise<Map<string, string | null>> {
+    if (accommodationIds.length === 0) return new Map();
+    try {
+      return await this.zoneLookup(accommodationIds);
+    } catch (error) {
+      // Sem a zona não dá para saber se é terceirizada: segue sem filtrar (comportamento anterior) e registra.
+      console.warn("[CangeAuthorization] Falha ao ler zonas dos apartamentos; seguindo sem filtro de zona terceirizada.", error);
+      return new Map();
+    }
   }
 
   async getDecisions(date: string): Promise<CangeAuthorizationDecisionResult> {
@@ -338,6 +370,7 @@ export class CangeAuthorizationDecisionService {
         dateMismatchCheckinsSkipped: validCheckins.length - dateMatchedCheckins.length,
         dateMismatchCheckoutsSkipped: validCheckouts.length - dateMatchedCheckouts.length,
         operationalBlocksSkipped: classifiedCheckins.operationalBlocks.length + classifiedCheckouts.operationalBlocks.length,
+        outsourcedZoneSkipped: 0,
         unknownRecordsSkipped: classifiedCheckins.unknowns.length + classifiedCheckouts.unknowns.length,
         duplicateCheckinsSuppressed: deduplicatedCheckins.suppressed,
         duplicateCheckoutsSuppressed: deduplicatedCheckouts.suppressed,
@@ -359,8 +392,15 @@ export class CangeAuthorizationDecisionService {
       ...unknownCheckoutsByAccommodation.keys(),
       ...unknownCheckinsByAccommodation.keys(),
     ])).sort();
+    const zonesByAccommodation = await this.loadZones(accommodationIds);
 
     for (const accommodationId of accommodationIds) {
+      if (isOutsourcedCleaningZone(zonesByAccommodation.get(accommodationId))) {
+        result.summary.outsourcedZoneSkipped += 1;
+        this.addSkipped(result, accommodationId, "outsourced_zone", null);
+        continue;
+      }
+
       const checkouts = checkoutsByAccommodation.get(accommodationId) ?? [];
       const checkins = checkinsByAccommodation.get(accommodationId) ?? [];
       const operationalCheckouts = operationalCheckoutsByAccommodation.get(accommodationId) ?? [];

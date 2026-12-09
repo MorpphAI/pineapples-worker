@@ -114,6 +114,11 @@ export abstract class BaseScaleService {
                 continue;
             }
 
+            if (utils.isOutsourcedCleaningZone(zone)) {
+                this.warnings.push(`Imovel ${accommodation.name} ignorado: zona ${zone} com faxina terceirizada.`);
+                continue;
+            }
+
             let stayDuration: number | null = null;
             if (bookingOut?.stayDates?.arrival && bookingOut?.stayDates?.departure) {
                 const arrival = new Date(bookingOut.stayDates.arrival);

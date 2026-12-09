@@ -16,6 +16,7 @@ export {
 export {
     cleanerCanWorkZone,
     extractZoneFromAccommodationName,
+    isOutsourcedCleaningZone,
     normalizeKey,
 } from "../domain/scale/zoneMatching";
 export {
